@@ -30,6 +30,8 @@ TOP_K = int(os.environ.get("TOP_K", "5"))
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "800"))
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 LOG_TTL_DAYS = int(os.environ.get("LOG_TTL_DAYS", "90"))
+STAGE = os.environ.get("STAGE", "dev")
+METRIC_NAMESPACE = "CnuHaksa"
 MAX_QUESTION_LEN = 500
 MAX_COMMENT_LEN = 300
 KST = timezone(timedelta(hours=9))
@@ -248,6 +250,36 @@ def _public_source(s: dict) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 운영 지표
+_METRIC_UNITS = {
+    "Answered": "Count", "LowScore": "Count", "ModelNoAnswer": "Count", "Failed": "Count",
+    "LatencyMs": "Milliseconds", "RetrieveMs": "Milliseconds", "GenerateMs": "Milliseconds",
+    "InputTokens": "Count", "OutputTokens": "Count",
+}
+
+
+def emit_metrics(values: dict, fields: dict) -> None:
+    """CloudWatch 임베디드 지표 형식(EMF)으로 한 줄 출력한다.
+
+    Lambda 로그에 이 JSON이 찍히면 CloudWatch가 CnuHaksa 네임스페이스의 지표로 바꾸고,
+    나머지 필드(reason, topScore 등)는 Logs Insights에서 바로 조회할 수 있다.
+    """
+    metrics = {k: v for k, v in values.items() if k in _METRIC_UNITS and v is not None}
+    print(json.dumps({
+        "_aws": {
+            "Timestamp": int(time.time() * 1000),
+            "CloudWatchMetrics": [{
+                "Namespace": METRIC_NAMESPACE,
+                "Dimensions": [["Stage"]],
+                "Metrics": [{"Name": k, "Unit": _METRIC_UNITS[k]} for k in metrics],
+            }],
+        },
+        "Stage": STAGE,
+        **metrics,
+        **fields,
+    }, ensure_ascii=False))
+
+
 # ---------------------------------------------------------------- 라우트
 def health(context) -> dict:
     return _response(200, {
@@ -288,8 +320,10 @@ def chat(event: dict, context) -> dict:
         chunks = retrieve(masked, admit_year, dept)
     except (ClientError, BotoCoreError) as err:
         logger.error("retrieve failed: %s", err)
+        emit_metrics({"Failed": 1, "LatencyMs": int((time.time() - started) * 1000)},
+                     {"route": "/chat", "requestId": request_id, "reason": "retrieve_error", "errorCode": _error_code(err)})
         return _response(502, {"requestId": request_id, "error": "문서 검색 중 오류가 발생했습니다.", "code": _error_code(err)})
-    timing["retrieveMs"] = int((time.time() - t0) * 1000)
+    timing["RetrieveMs"] = int((time.time() - t0) * 1000)
 
     top_score = max((c["score"] for c in chunks), default=0.0)
     relevant = [c for c in chunks if c["score"] >= MIN_SCORE]
@@ -303,8 +337,10 @@ def chat(event: dict, context) -> dict:
             gen = generate(build_prompt(masked, sources, admit_year, dept))
         except (ClientError, BotoCoreError) as err:
             logger.error("generate failed: %s", err)
+            emit_metrics({"Failed": 1, "LatencyMs": int((time.time() - started) * 1000), **timing},
+                         {"route": "/chat", "requestId": request_id, "reason": "generate_error", "errorCode": _error_code(err)})
             return _response(502, {"requestId": request_id, "error": "답변 생성 중 오류가 발생했습니다.", "code": _error_code(err)})
-        timing["generateMs"] = int((time.time() - t1) * 1000)
+        timing["GenerateMs"] = int((time.time() - t1) * 1000)
         text = strip_markdown(gen["text"])
         if text and NO_ANSWER_MARK not in text:
             answered, answer = True, text
@@ -334,12 +370,17 @@ def chat(event: dict, context) -> dict:
         log_ok = False
         logger.error("dynamodb put_item failed: %s", err)
 
-    logger.info(json.dumps({
-        "route": "/chat", "requestId": request_id, "answered": answered, "reason": reason,
-        "topScore": round(top_score, 4), "chunks": len(chunks), "relevant": len(relevant),
-        "latencyMs": latency_ms, **timing,
-        "inputTokens": gen.get("inputTokens"), "outputTokens": gen.get("outputTokens"),
-    }, ensure_ascii=False))
+    emit_metrics({
+        "Answered": int(reason == "answered"), "LowScore": int(reason == "low_score"),
+        "ModelNoAnswer": int(reason == "model_no_answer"), "Failed": 0,
+        "LatencyMs": latency_ms, **timing,
+        "InputTokens": gen.get("inputTokens"), "OutputTokens": gen.get("outputTokens"),
+    }, {
+        "route": "/chat", "requestId": request_id, "reason": reason, "question": masked,
+        "admitYear": admit_year, "dept": dept, "topScore": round(top_score, 4),
+        "chunks": len(chunks), "relevant": len(relevant), "sources": [s["title"] for s in used],
+        "dynamodbLog": log_ok,
+    })
 
     return _response(200, {
         "requestId": request_id,

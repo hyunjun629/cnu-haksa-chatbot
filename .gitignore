@@ -19,3 +19,6 @@ Thumbs.db
 .env
 *.pem
 credentials
+
+# 운영 점검 스크립트 결과 (CloudShell)
+results/

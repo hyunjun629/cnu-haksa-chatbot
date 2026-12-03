@@ -51,6 +51,29 @@ bash scripts/deploy.sh
 
 스크립트가 템플릿 검사 → 스택 배포 → 웹 업로드 → 문서 업로드 → Knowledge Base 동기화 → `/health`·`/chat` 확인까지 진행합니다.
 
+## 모니터링
+
+배포하면 CloudWatch 대시보드 `cnu-haksa-dev`와 경보 5개가 함께 만들어집니다. 경보 알림을 이메일로 받으려면 처음 한 번 이메일을 지정해 배포하고, 받은 메일에서 구독을 확인합니다.
+
+```bash
+ALERT_EMAIL=me@example.com bash scripts/deploy.sh
+```
+
+| 구분 | 내용 |
+|---|---|
+| 대시보드 | API 요청 수·4xx·5xx, API 응답 시간(평균·p90·최대), 처리 결과(답변·근거 부족·실패), 단계별 시간(검색·생성), Lambda 호출·오류·실행 시간, 토큰 사용량, 경보 상태, 최근 질문 로그, 상태 코드별 액세스 로그 |
+| 경보 (SNS 이메일) | 5xx 1건 이상, 4xx 10건 이상(5분), API 응답 시간 p90 5초 초과, Lambda 오류, 하루 토큰 사용량 초과 |
+| 로그 | Lambda 로그(질문별 처리 결과·점수·단계별 시간, EMF 지표 `CnuHaksa`), API Gateway 액세스 로그 `/aws/apigateway/cnu-haksa-api-dev` |
+| Logs Insights 저장 쿼리 | `cnu-haksa-dev/` 아래 처리 결과별 집계, 느린 요청, 오류·시간 초과, API 상태 코드 |
+
+운영 점검 스크립트 (CloudShell, 결과는 `results/`에 저장):
+
+```bash
+bash scripts/traffic.sh        # 테스트 트래픽: 정상 질문 → 잘못된 요청(400) → 동시 요청(429)
+bash scripts/quality_check.sh  # 답변 품질 검사 25문항: 정확성·출처·근거 부족 판단
+bash scripts/ops_report.sh     # DynamoDB 기록 집계: 처리 결과·처리 시간·인용 문서·근거 부족 질문·피드백
+```
+
 ## 로컬 테스트
 
 ```bash

@@ -27,6 +27,17 @@ Parameters:
     Type: String
     Default: "0.65"  # 실제 배포 값은 scripts/deploy.sh의 MIN_SCORE (debug-log 8번)
     Description: If the top retrieval score is below this value, the model is not called and a no-basis message is returned
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email address that receives CloudWatch alarm notifications through SNS (empty = no subscription)
+  DailyTokenLimit:
+    Type: Number
+    Default: 200000
+    Description: Alarm when Bedrock input + output tokens in one day exceed this value
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
 
 Globals:
   Api:
@@ -254,9 +265,14 @@ Resources:
   # ---------- 백엔드 API (API Gateway REST + Lambda) ----------
   ChatApi:
     Type: AWS::Serverless::Api
+    DependsOn: ApiGatewayAccount
     Properties:
       Name: !Sub cnu-haksa-api-${Stage}
       StageName: !Ref Stage
+      # 요청마다 상태 코드·지연 시간을 남기는 액세스 로그 (요청 제한 429처럼 Lambda까지 오지 않는 요청도 기록)
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","time":"$context.requestTime","method":"$context.httpMethod","path":"$context.resourcePath","status":$context.status,"latencyMs":$context.responseLatency,"integrationLatencyMs":"$context.integrationLatency","bytes":"$context.responseLength","error":"$context.error.message"}' 
       EndpointConfiguration:
         Type: REGIONAL
       Cors:
@@ -268,6 +284,32 @@ Resources:
           HttpMethod: "*"
           ThrottlingRateLimit: 5
           ThrottlingBurstLimit: 10
+
+  # ---------- 모니터링: API 액세스 로그 ----------
+  # API Gateway가 CloudWatch Logs에 쓰려면 리전마다 계정 설정에 로그 역할이 지정되어 있어야 한다.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
+
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/cnu-haksa-api-${Stage}
+      RetentionInDays: 90
 
   ChatFunctionLogGroup:
     Type: AWS::Logs::LogGroup
@@ -294,6 +336,7 @@ Resources:
           MAX_TOKENS: "800"
           ALLOWED_ORIGIN: !Sub https://${WebDistribution.DomainName}
           LOG_TTL_DAYS: "90"
+          STAGE: !Ref Stage
       # 최소 권한: 로그 테이블 쓰기, 이 Knowledge Base 검색, 지정한 생성 모델 호출만 허용
       Policies:
         - Statement:
@@ -339,10 +382,278 @@ Resources:
             Path: /feedback
             Method: post
 
+  # ---------- 모니터링: 경보 → SNS 이메일 알림 ----------
+  # 대시보드·경보 문자열은 영문으로 둔다 (한글은 sam deploy 후 ?로 저장됨, debug-log 7번)
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub cnu-haksa-alerts-${Stage}
+      DisplayName: CNU Haksa Alerts
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  ApiServerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cnu-haksa-${Stage}-api-5xx
+      AlarmDescription: API returned one or more 5xx responses in 5 minutes
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub cnu-haksa-api-${Stage}
+        - Name: Stage
+          Value: !Ref Stage
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  ApiClientErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cnu-haksa-${Stage}-api-4xx-surge
+      AlarmDescription: 10 or more 4xx responses (bad requests, throttling 429) in 5 minutes
+      Namespace: AWS/ApiGateway
+      MetricName: 4XXError
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub cnu-haksa-api-${Stage}
+        - Name: Stage
+          Value: !Ref Stage
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  ApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cnu-haksa-${Stage}-api-latency-p90
+      AlarmDescription: 90th percentile API latency above 5 seconds in 5 minutes
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub cnu-haksa-api-${Stage}
+        - Name: Stage
+          Value: !Ref Stage
+      ExtendedStatistic: p90
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cnu-haksa-${Stage}-lambda-errors
+      AlarmDescription: Chat Lambda function errors or timeouts in 5 minutes
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ChatFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  DailyTokenAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cnu-haksa-${Stage}-daily-tokens
+      AlarmDescription: Bedrock input + output tokens in one day above the daily limit (cost guard)
+      Metrics:
+        - Id: total
+          Expression: input + output
+          Label: Total tokens
+          ReturnData: true
+        - Id: input
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: CnuHaksa
+              MetricName: InputTokens
+              Dimensions:
+                - Name: Stage
+                  Value: !Ref Stage
+            Period: 86400
+            Stat: Sum
+        - Id: output
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: CnuHaksa
+              MetricName: OutputTokens
+              Dimensions:
+                - Name: Stage
+                  Value: !Ref Stage
+            Period: 86400
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: !Ref DailyTokenLimit
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # ---------- 모니터링: 대시보드 ----------
+  OpsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub cnu-haksa-${Stage}
+      DashboardBody: !Sub |
+        {
+          "start": "-PT3H",
+          "periodOverride": "inherit",
+          "widgets": [
+            {"type": "metric", "x": 0, "y": 0, "width": 8, "height": 6, "properties": {
+              "title": "API requests and errors (count / 1 min)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+              "metrics": [
+                ["AWS/ApiGateway", "Count", "ApiName", "cnu-haksa-api-${Stage}", "Stage", "${Stage}", {"label": "Requests"}],
+                [".", "4XXError", ".", ".", ".", ".", {"label": "4xx (bad request, throttled)", "color": "#ff7f0e"}],
+                [".", "5XXError", ".", ".", ".", ".", {"label": "5xx", "color": "#d62728"}]
+              ]}},
+            {"type": "metric", "x": 8, "y": 0, "width": 8, "height": 6, "properties": {
+              "title": "API latency (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+              "metrics": [
+                ["AWS/ApiGateway", "Latency", "ApiName", "cnu-haksa-api-${Stage}", "Stage", "${Stage}", {"stat": "Average", "label": "Average"}],
+                ["...", {"stat": "p90", "label": "p90"}],
+                ["...", {"stat": "Maximum", "label": "Max"}]
+              ],
+              "annotations": {"horizontal": [{"label": "Alarm 5000 ms (p90)", "value": 5000}]}}},
+            {"type": "metric", "x": 16, "y": 0, "width": 8, "height": 6, "properties": {
+              "title": "Chat results (count / 1 min)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "stat": "Sum", "period": 60,
+              "metrics": [
+                ["CnuHaksa", "Answered", "Stage", "${Stage}", {"label": "Answered", "color": "#2ca02c"}],
+                [".", "LowScore", ".", ".", {"label": "No basis (score below MinScore)", "color": "#ff7f0e"}],
+                [".", "ModelNoAnswer", ".", ".", {"label": "No basis (model NO_ANSWER)", "color": "#bcbd22"}],
+                [".", "Failed", ".", ".", {"label": "Failed (502)", "color": "#d62728"}]
+              ]}},
+            {"type": "metric", "x": 0, "y": 6, "width": 8, "height": 6, "properties": {
+              "title": "Chat time by stage (ms, average)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+              "metrics": [
+                ["CnuHaksa", "RetrieveMs", "Stage", "${Stage}", {"label": "Retrieve (Knowledge Bases)"}],
+                [".", "GenerateMs", ".", ".", {"label": "Generate (Claude)"}],
+                [".", "LatencyMs", ".", ".", {"label": "Total in Lambda"}]
+              ]}},
+            {"type": "metric", "x": 8, "y": 6, "width": 8, "height": 6, "properties": {
+              "title": "Lambda invocations, errors, throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+              "metrics": [
+                ["AWS/Lambda", "Invocations", "FunctionName", "cnu-haksa-chat-${Stage}", {"label": "Invocations"}],
+                [".", "Errors", ".", ".", {"label": "Errors", "color": "#d62728"}],
+                [".", "Throttles", ".", ".", {"label": "Throttles", "color": "#ff7f0e"}],
+                [".", "ConcurrentExecutions", ".", ".", {"stat": "Maximum", "label": "Concurrent (max)"}]
+              ]}},
+            {"type": "metric", "x": 16, "y": 6, "width": 8, "height": 6, "properties": {
+              "title": "Lambda duration (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+              "metrics": [
+                ["AWS/Lambda", "Duration", "FunctionName", "cnu-haksa-chat-${Stage}", {"stat": "Average", "label": "Average"}],
+                ["...", {"stat": "p90", "label": "p90"}],
+                ["...", {"stat": "Maximum", "label": "Max"}]
+              ]}},
+            {"type": "metric", "x": 0, "y": 12, "width": 8, "height": 6, "properties": {
+              "title": "Bedrock tokens (sum / 5 min)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+              "metrics": [
+                ["CnuHaksa", "InputTokens", "Stage", "${Stage}", {"label": "Input tokens"}],
+                [".", "OutputTokens", ".", ".", {"label": "Output tokens"}]
+              ]}},
+            {"type": "metric", "x": 8, "y": 12, "width": 8, "height": 6, "properties": {
+              "title": "Totals for the selected time range", "region": "${AWS::Region}", "view": "singleValue", "stat": "Sum", "period": 60, "setPeriodToTimeRange": true,
+              "metrics": [
+                ["AWS/ApiGateway", "Count", "ApiName", "cnu-haksa-api-${Stage}", "Stage", "${Stage}", {"label": "API requests"}],
+                [".", "4XXError", ".", ".", ".", ".", {"label": "4xx"}],
+                [".", "5XXError", ".", ".", ".", ".", {"label": "5xx"}],
+                ["CnuHaksa", "Answered", "Stage", "${Stage}", {"label": "Answered"}],
+                [".", "LowScore", ".", ".", {"label": "No basis (score)"}],
+                [".", "ModelNoAnswer", ".", ".", {"label": "No basis (model)"}]
+              ]}},
+            {"type": "alarm", "x": 16, "y": 12, "width": 8, "height": 6, "properties": {
+              "title": "Alarms", "alarms": [
+                "${ApiServerErrorAlarm.Arn}", "${ApiClientErrorAlarm.Arn}", "${ApiLatencyAlarm.Arn}",
+                "${LambdaErrorAlarm.Arn}", "${DailyTokenAlarm.Arn}"
+              ]}},
+            {"type": "log", "x": 0, "y": 18, "width": 24, "height": 7, "properties": {
+              "title": "Recent chat requests (Lambda log)", "region": "${AWS::Region}", "view": "table",
+              "query": "SOURCE '/aws/lambda/cnu-haksa-chat-${Stage}' | fields @timestamp, reason, topScore, LatencyMs, RetrieveMs, GenerateMs, question | filter route = '/chat' | sort @timestamp desc | limit 20"}},
+            {"type": "log", "x": 0, "y": 25, "width": 24, "height": 6, "properties": {
+              "title": "API responses by status (access log)", "region": "${AWS::Region}", "view": "table",
+              "query": "SOURCE '/aws/apigateway/cnu-haksa-api-${Stage}' | stats count(*) as requests, avg(latencyMs) as avgMs, max(latencyMs) as maxMs by status, method, path | sort requests desc"}}
+          ]
+        }
+
+  # ---------- 모니터링: Logs Insights 저장 쿼리 ----------
+  ChatResultsQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub cnu-haksa-${Stage}/chat-results-by-reason
+      LogGroupNames: [!Ref ChatFunctionLogGroup]
+      QueryString: |
+        filter route = "/chat"
+        | stats count(*) as requests, avg(LatencyMs) as avgMs, pct(LatencyMs, 90) as p90Ms, avg(topScore) as avgTopScore by reason
+
+  SlowRequestsQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub cnu-haksa-${Stage}/slow-requests
+      LogGroupNames: [!Ref ChatFunctionLogGroup]
+      QueryString: |
+        filter route = "/chat"
+        | fields @timestamp, question, reason, LatencyMs, RetrieveMs, GenerateMs, OutputTokens
+        | sort LatencyMs desc
+        | limit 20
+
+  ErrorsQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub cnu-haksa-${Stage}/errors-and-timeouts
+      LogGroupNames: [!Ref ChatFunctionLogGroup]
+      QueryString: |
+        filter @message like /\[ERROR\]|Task timed out|_error"/
+        | fields @timestamp, @message
+        | sort @timestamp desc
+        | limit 50
+
+  ApiStatusQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub cnu-haksa-${Stage}/api-status-codes
+      LogGroupNames: [!Ref ApiAccessLogGroup]
+      QueryString: |
+        stats count(*) as requests, avg(latencyMs) as avgMs, max(latencyMs) as maxMs by status, method, path
+        | sort requests desc
+
 Outputs:
   WebUrl:
     Description: Web app URL (CloudFront)
     Value: !Sub https://${WebDistribution.DomainName}
+  DashboardUrl:
+    Description: CloudWatch operations dashboard
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/cnu-haksa-${Stage}
+  AlertTopicArn:
+    Description: SNS topic for alarm notifications
+    Value: !Ref AlertTopic
   ApiUrl:
     Description: Backend API base URL
     Value: !Sub https://${ChatApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}

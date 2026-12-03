@@ -192,3 +192,34 @@ def test_snippet_hides_markdown():
 
 def test_unknown_route():
     assert call("GET", "/nope")[0] == 404
+
+
+def emf_lines(out):
+    return [json.loads(l) for l in out.splitlines() if l.startswith('{"_aws"')]
+
+
+def test_metrics_answered(fake_aws, capsys):
+    call("POST", "/chat", {"question": "정정 기간 언제야?"})
+    (line,) = emf_lines(capsys.readouterr().out)
+    names = [m["Name"] for m in line["_aws"]["CloudWatchMetrics"][0]["Metrics"]]
+    assert line["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "CnuHaksa"
+    assert line["Stage"] == "dev" and line["Answered"] == 1 and line["LowScore"] == 0
+    assert {"LatencyMs", "RetrieveMs", "GenerateMs", "InputTokens", "OutputTokens"} <= set(names)
+    assert line["InputTokens"] == 900 and line["reason"] == "answered"
+
+
+def test_metrics_low_score_has_no_generate_time(fake_aws, capsys):
+    fake_aws.kb.retrieve.return_value = {"retrievalResults": [chunk("무관", 0.12, "09.md", "연락처")]}
+    call("POST", "/chat", {"question": "학식 메뉴 알려줘"})
+    (line,) = emf_lines(capsys.readouterr().out)
+    names = [m["Name"] for m in line["_aws"]["CloudWatchMetrics"][0]["Metrics"]]
+    assert line["LowScore"] == 1 and "GenerateMs" not in names and "InputTokens" not in names
+
+
+def test_metrics_failure(fake_aws, capsys):
+    from botocore.exceptions import ClientError
+
+    fake_aws.llm.converse.side_effect = ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "Converse")
+    call("POST", "/chat", {"question": "정정 기간"})
+    (line,) = emf_lines(capsys.readouterr().out)
+    assert line["Failed"] == 1 and line["reason"] == "generate_error" and line["errorCode"] == "ThrottlingException"

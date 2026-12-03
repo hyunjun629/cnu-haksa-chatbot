@@ -12,6 +12,12 @@ STAGE="${STAGE:-dev}"
 # 근거 판단 기준값. sam deploy는 지정하지 않은 파라미터를 이전 값으로 유지하므로 매번 명시한다.
 # (scripts/score_check.sh 측정: 관련 질문 최저 0.699, 무관 질문 최고 0.618)
 MIN_SCORE="${MIN_SCORE:-0.65}"
+# 경보 알림을 받을 이메일 (처음 한 번만 지정하면 이후 배포에서는 이전 값이 유지된다)
+#   예: ALERT_EMAIL=me@example.com bash scripts/deploy.sh
+PARAMS=("Stage=$STAGE" "MinScore=$MIN_SCORE")
+if [ -n "${ALERT_EMAIL:-}" ]; then
+  PARAMS+=("AlertEmail=$ALERT_EMAIL")
+fi
 
 cd "$(dirname "$0")/.."
 
@@ -25,7 +31,7 @@ sam deploy \
   --region "$REGION" \
   --resolve-s3 \
   --capabilities CAPABILITY_IAM \
-  --parameter-overrides "Stage=$STAGE" "MinScore=$MIN_SCORE" \
+  --parameter-overrides "${PARAMS[@]}" \
   --no-confirm-changeset \
   --no-fail-on-empty-changeset
 
@@ -88,4 +94,5 @@ cat <<EOF
   API       : $API_URL
   문서 버킷 : s3://$DOCS_BUCKET
   Knowledge Base ID: $KB_ID
+  대시보드  : $(output DashboardUrl)
 EOF
