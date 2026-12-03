@@ -60,7 +60,7 @@ for r, c in reasons.most_common():
 lat = [int(i["latencyMs"]) for i in chats if "latencyMs" in i]
 if lat:
     print(f"  전체 처리 시간: 평균 {sum(lat) // len(lat)}ms, p50 {pct(lat, 50)}ms, p90 {pct(lat, 90)}ms, 최대 {max(lat)}ms")
-filt = Counter("학번·학과 선택" if i.get("admitYear") or i.get("dept") else "선택 없음" for i in chats)
+filt = Counter("학번·학과 선택" if i.get("admitYear") or i.get("dept") not in ("", "None", None) else "선택 없음" for i in chats)
 print("  조건 선택: " + ", ".join(f"{k} {v}건" for k, v in filt.items()))
 src = Counter(t for i in chats for t in i.get("sourceTitles", []))
 print("\n많이 인용된 문서")

@@ -308,7 +308,8 @@ def chat(event: dict, context) -> dict:
     admit_year = _num(data.get("admitYear"))
     if admit_year is not None and not 1990 <= admit_year <= 2100:
         admit_year = None
-    dept = str(data.get("dept", "")).strip()[:50]
+    # null이 오면 str(None)이 "None"이 되어 학과 필터가 잘못 걸리므로 빈 값으로 처리 (docs/debug-log.md 9번)
+    dept = str(data.get("dept") or "").strip()[:50]
 
     masked = mask_personal_info(question)
     request_id = getattr(context, "aws_request_id", "local")

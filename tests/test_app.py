@@ -223,3 +223,11 @@ def test_metrics_failure(fake_aws, capsys):
     call("POST", "/chat", {"question": "정정 기간"})
     (line,) = emf_lines(capsys.readouterr().out)
     assert line["Failed"] == 1 and line["reason"] == "generate_error" and line["errorCode"] == "ThrottlingException"
+
+
+def test_null_filters_are_ignored(fake_aws):
+    """학번·학과를 null로 보내면 필터 없이 검색해야 한다 (예전에는 dept가 "None" 문자열이 됨)."""
+    _, body, _ = call("POST", "/chat", {"question": "졸업 학점", "admitYear": None, "dept": None})
+    assert body["filters"] == {"admitYear": None, "dept": None}
+    f = fake_aws.kb.retrieve.call_args.kwargs["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"]
+    assert "None" not in json.dumps(f) and list(f) == ["greaterThanOrEquals"]
